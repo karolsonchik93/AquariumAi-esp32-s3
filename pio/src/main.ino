@@ -56,6 +56,7 @@
 
 #include "config.h"
 #include "webui.h"
+#include "tank_bg.h"
 #if __has_include("widget_apk.h")
   #include "widget_apk.h"                   // приложение-виджет Android, отдаётся по /api/widget.apk
 #else
@@ -341,6 +342,7 @@ static void   httpServe(WiFiClient& c);
 static bool   httpReadRequest(WiFiClient& c, char* method, size_t mlen, char* path, size_t plen,
                               char* query, size_t qlen, long* contentLen);
 static void   httpSendPage(WiFiClient& c);
+static void   httpSendTankImage(WiFiClient& c);
 static void   httpSendState(WiFiClient& c);
 static void   httpSendHistory(WiFiClient& c, uint32_t windowSec);
 static void   httpSendScan(WiFiClient& c);
@@ -1591,6 +1593,21 @@ static void httpSendPage(WiFiClient& c) {
   c.flush();
 }
 
+static void httpSendTankImage(WiFiClient& c) {
+  c.print(F("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: public, max-age=2592000\r\nConnection: close\r\nContent-Length: "));
+  c.print((unsigned long)AQUARIUM_BG_JPG_LEN);
+  c.print(F("\r\n\r\n"));
+  uint32_t off = 0;
+  while (off < AQUARIUM_BG_JPG_LEN) {
+    uint32_t chunk = AQUARIUM_BG_JPG_LEN - off;
+    if (chunk > 2048) chunk = 2048;
+    c.write(AQUARIUM_BG_JPG + off, chunk);
+    off += chunk;
+    delay(1);
+  }
+  c.flush();
+}
+
 static void httpSendState(WiFiClient& c) {
   static char buf[STATE_JSON_MAX];
   int n = buildStateJson(buf, sizeof(buf));
@@ -2076,6 +2093,8 @@ static void httpServe(WiFiClient& c) {
 
   if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
     httpSendPage(c);
+  } else if (!strcmp(path, "/aquarium-bg.jpg")) {
+    httpSendTankImage(c);
   } else if (!strcmp(path, "/api/state")) {
     httpSendState(c);
   } else if (!strcmp(path, "/api/history")) {
