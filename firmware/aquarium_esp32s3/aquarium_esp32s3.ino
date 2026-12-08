@@ -835,6 +835,32 @@ static void controlFan() {
   relayWrite(RLY_FAN, on);
 }
 
+/* Плавное изменение яркости в ручном режиме: ползунок задаёт цель,
+   а свет подходит к ней со скоростью MANUAL_RATE_PCT_S процентов в секунду. */
+static float    manualCur[LED_CHANNELS];
+static bool     manualCurInit = false;
+static uint32_t manualLastMs = 0;
+
+/* вход в ручной режим: стартуем с той яркости, что горит сейчас, без скачка */
+static void manualBegin() {
+  if (manualCurInit) return;
+  for (uint8_t i = 0; i < LED_CHANNELS; i++) manualCur[i] = (float)ledPct[i];
+  manualCurInit = true;
+  manualLastMs = millis();
+}
+
+static uint8_t manualStep(uint8_t ch, uint8_t target, float dt) {
+  float cur = manualCur[ch];
+  float tgt = (float)target;
+  float step = MANUAL_RATE_PCT_S * dt;
+  if (MANUAL_RATE_PCT_S <= 0.0f || fabsf(tgt - cur) <= step) cur = tgt;
+  else cur += (tgt > cur) ? step : -step;
+  if (cur < 0.0f) cur = 0.0f;
+  if (cur > 100.0f) cur = 100.0f;
+  manualCur[ch] = cur;
+  return (uint8_t)(cur + 0.5f);
+}
+
 static void controlLight() {
   uint32_t now = millis();
   static uint32_t lastRun = 0;
@@ -843,14 +869,20 @@ static void controlLight() {
 
   if (cfg.lightMode == 2) {                     // ночник принудительно
     lightPhase = LP_NIGHT;
+    manualCurInit = false;
     for (uint8_t i = 0; i < LED_CHANNELS; i++) ledWrite(i, cfg.nightPct[i]);
     return;
   }
-  if (cfg.lightMode == 1) {                     // ручной режим
+  if (cfg.lightMode == 1) {                     // ручной режим, плавно 3 %/с
     lightPhase = LP_MANUAL;
-    for (uint8_t i = 0; i < LED_CHANNELS; i++) ledWrite(i, cfg.manualPct[i]);
+    manualBegin();
+    float dt = (float)(now - manualLastMs) / 1000.0f;
+    manualLastMs = now;
+    if (dt > 1.0f) dt = 1.0f;                   // после паузы не прыгаем
+    for (uint8_t i = 0; i < LED_CHANNELS; i++) ledWrite(i, manualStep(i, cfg.manualPct[i], dt));
     return;
   }
+  manualCurInit = false;
 
   time_t t = time(nullptr);
   struct tm tmv;
@@ -875,10 +907,15 @@ static void controlLight() {
     lightPhase = LP_NIGHT;
     for (uint8_t i = 0; i < LED_CHANNELS; i++) pct[i] = 0;
   } else if (el < (int16_t)ramp) {
-    /* рассвет: от выключенного к дневной яркости */
+    /* рассвет: начинаем не с нуля, а с DAWN_START_PCT и идём к дневной яркости */
     lightPhase = LP_DAWN;
     float s = smoothstep01((float)el / (float)ramp);
-    for (uint8_t i = 0; i < LED_CHANNELS; i++) pct[i] = (uint8_t)((float)cfg.dayPct[i] * s + 0.5f);
+    for (uint8_t i = 0; i < LED_CHANNELS; i++) {
+      float start = (float)DAWN_START_PCT;
+      if (start > (float)cfg.dayPct[i]) start = (float)cfg.dayPct[i];   // не выше дневной
+      float v = start + ((float)cfg.dayPct[i] - start) * s;
+      pct[i] = (uint8_t)(v + 0.5f);
+    }
   } else if (el < dur) {
     /* день */
     lightPhase = LP_DAY;
@@ -902,6 +939,33 @@ static void controlLight() {
       pct[i] = (nightLen > 0 && afterOff < nightLen) ? cfg.nightPct[i] : 0;
   }
   for (uint8_t i = 0; i < LED_CHANNELS; i++) ledWrite(i, pct[i]);
+
+  /* Диагностика: пишем в порт только смену фазы и резкие скачки яркости.
+     Если светильник когда-нибудь «моргнёт», по журналу сразу видно, была ли
+     команда от прошивки или плата просто перезагрузилась. */
+#if LIGHT_LOG
+  static uint8_t logPhase = 255, logPct = 255;
+  uint8_t nowPhase = (uint8_t)lightPhase;
+  uint8_t nowPct = pct[0];
+  if (nowPhase != logPhase || (nowPct > logPct + 25) || (nowPct + 25 < logPct)) {
+    logPhase = nowPhase; logPct = nowPct;
+    Serial.print(F("[свет] "));
+    Serial.print(nowMin / 60); Serial.print(':');
+    if ((nowMin % 60) < 10) Serial.print('0');
+    Serial.print(nowMin % 60);
+    Serial.print(F(" фаза "));
+    Serial.print(nowPhase);
+    Serial.print(F(" яркость "));
+    Serial.print(nowPct);
+    Serial.print(F(" % (день "));
+    Serial.print(cfg.dayPct[0]);
+    Serial.print(F(", ночник "));
+    Serial.print(cfg.nightPct[0]);
+    Serial.print(F(", переход "));
+    Serial.print(ramp);
+    Serial.println(F(" мин)"));
+  }
+#endif
 }
 
 /* ====================== ИСТОРИЯ (PSRAM + флеш) ====================== */
@@ -2694,6 +2758,11 @@ void setup() {
   pwmInit(3, PIN_FAN_PWM, 25000, LED_PWM_BITS);
   pwmWrite(3, PIN_FAN_PWM, 0);
 #endif
+  /* Встроенный RGB: отправляем один чёрный кадр. WS2812 помнит последнее
+     состояние после сброса питания, поэтому недостаточно просто перестать
+     им управлять — нужно явно погасить. Дальше (при STATUS_RGB_ENABLE 0)
+     пин не трогаем вообще. */
+  rgbWrite(PIN_STATUS_RGB, 0, 0, 0);
 
   /* 6. История в PSRAM */
   historyInit();
